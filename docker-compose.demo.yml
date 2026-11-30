@@ -45,7 +45,9 @@ services:
     ports:
       - "${DEMO_PG_PORT:-5433}:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U pgpulse -d pgpulse"]
+      # -h 127.0.0.1: the temporary server used by the init scripts listens on the
+      # unix socket only, so this passes only after migrations and seeding are done.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U pgpulse -d pgpulse"]
       interval: 3s
       timeout: 3s
       retries: 40

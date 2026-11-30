@@ -169,6 +169,92 @@ curl -s "localhost:3000/v1/analytics/errors"     -H "x-api-key: $KEY"
 curl -s "localhost:3000/v1/analytics/timeseries?granularity=hour" -H "x-api-key: $KEY"
 ```
 
+<a id="demo"></a>
+## 60-second demo: lock contention in `/internal/db-health`
+
+A self-contained sandbox plus a load simulator, so the diagnostics endpoint has
+real blocking chains to report. It runs next to the main stack (own compose
+project, volume and port `5433`). Needs Docker and Node 20+.
+
+```bash
+# 1. Postgres 16 with pg_stat_statements, all migrations, 5 tenants / 300k events (~20 s first run)
+docker compose -f docker-compose.demo.yml up -d --build --wait
+npm install
+
+# 2. The app, connected as the least-privilege monitoring role (see below)
+PRIMARY_DATABASE_URL=postgres://pgpulse_monitor:pgpulse_monitor_secret@localhost:5433/pgpulse INTERNAL_API_TOKEN=demo-token PORT=3100 npm run dev     # leave running
+
+# 3. In another terminal: blocking chains, seq scans, idle-in-transaction sessions, query bursts
+npm run simulate -- --duration 60
+
+# 4. In a third terminal, while step 3 runs
+curl -s -H "Authorization: Bearer demo-token" localhost:3100/internal/db-health | jq '.locks, .connections, .slow_queries.queries[:3]'
+```
+
+Expected `locks` while the simulator runs (pids and timings vary):
+
+```json
+{
+  "ok": true,
+  "blocked_sessions": 4,
+  "deadlock_suspected": false,
+  "root_blockers": [
+    { "pid": 2565, "application_name": "pgpulse-sim:lock-holder", "state": "idle in transaction",
+      "blocked_count": 4, "max_wait_ms": 6210, "in_cycle": false, "query": "SELECT id FROM events WHERE id = $1 AND ingested_at = $2::timestamptz FOR UPDATE" }
+  ],
+  "waiters": [
+    { "application_name": "pgpulse-sim:lock-middle", "direct_blockers": [2565], "root_blockers": [2565],
+      "lock": { "locktype": "transactionid", "mode": "ShareLock", "relation": null }, "wait_ms": 6210 },
+    { "application_name": "pgpulse-sim:lock-tail", "direct_blockers": [2566], "root_blockers": [2565],
+      "lock": { "locktype": "transactionid", "mode": "ShareLock", "relation": null }, "wait_ms": 6050 }
+  ]
+}
+```
+
+`root_blockers` is the list to act on: the sessions at the head of a chain,
+with how many sessions they hold up. Each waiter shows its direct blocker, the
+root it ultimately waits on, the lock it is waiting for, and for how long.
+`deadlock_suspected` turns true when sessions wait on each other in a cycle.
+
+Query text in `locks` and `slow_queries` is normalized: string and numeric
+literals become `$1` and `IN (...)` lists become `IN ($N)`, so tenant data does
+not leave the database through diagnostics.
+
+`npm run simulate -- --help` lists the options (`--scenarios locks,seqscan,idle,burst`,
+`--waiters`, `--idle-sessions`, `--burst-workers`). The simulator only reads or
+updates a row to itself inside transactions it rolls back, and refuses to run
+against a non-local host unless `--allow-remote` is given. Stop it with Ctrl-C
+and reset the sandbox with `docker compose -f docker-compose.demo.yml down -v`.
+
+### PostgreSQL privileges for the diagnostics role
+
+`/internal/db-health` only reads statistics views. Grant the app (or a separate
+read-only role used for `PRIMARY_DATABASE_URL`) `pg_monitor`:
+
+```sql
+GRANT pg_monitor TO your_app_role;      -- PostgreSQL 10+
+```
+
+Without it, PostgreSQL hides other users' data rather than raising an error, so
+the endpoint answers 200 with misleading results:
+
+| View | Without `pg_monitor` (verified on PostgreSQL 16) |
+|------|---------------------------------------------------|
+| `pg_stat_activity` | other roles' sessions show `state` NULL and `query` = `<insufficient privilege>`; the lock tree cannot attribute their queries |
+| `pg_stat_statements` | other roles' statements show `<insufficient privilege>` as their text |
+| `pg_locks`, `pg_blocking_pids()` | still visible to every role |
+
+`pg_monitor` includes `pg_read_all_stats` and `pg_read_all_settings`. It grants
+no access to table data and no write access. The demo creates `pgpulse_monitor`
+this way (`docker/demo/init-demo.sh`). The extension itself must be preloaded
+(`shared_preload_libraries = 'pg_stat_statements'`) and created once with
+`CREATE EXTENSION pg_stat_statements` by a superuser; the migrations do that.
+If it is missing, only the `slow_queries` section reports an error.
+
+Compatibility: the lock and statement queries are tested on PostgreSQL 12, 16 and
+17. `pg_locks.waitstart` exists from 14; on older servers the wait time falls
+back to the session's last state change.
+
 ## API
 
 | Method | Path | Auth | Notes |
@@ -188,7 +274,7 @@ curl -s "localhost:3000/v1/analytics/timeseries?granularity=hour" -H "x-api-key:
 | DELETE | `/v1/alerts/rules/:id` | x-api-key | delete a rule (tenant-scoped) |
 | GET  | `/v1/alerts/events` | x-api-key | recent fired alerts (`?limit=`) |
 | GET  | `/health` | none | pool stats, replica lag, read-router state, slow queries |
-| GET  | `/internal/db-health` | `Bearer $INTERNAL_API_TOKEN` | cache hit ratio, connections, replication lag, ingest buffer, top slow queries (404 unless the token is set) |
+| GET  | `/internal/db-health` | `Bearer $INTERNAL_API_TOKEN` | cache hit ratio, connections, replication lag, ingest buffer, top slow queries (normalized), blocked sessions and root blockers (404 unless the token is set; [demo](#demo)) |
 
 Analytics endpoints take `?from=&to=` (ISO-8601, default last 24h).
 
@@ -303,7 +389,7 @@ Locally (no Docker, against a reachable primary) the same scripts are
 migrations/           sequential raw SQL (tenants, partitions, indexes, cron, alerts, rollups)
 src/db/               PgBouncer-aware pools, lag-aware read router, migration runner
 src/rollup/           watermark-cursor rollup worker + segment planner
-scripts/              seed.ts (1M events) + benchmark.ts (EXPLAIN ANALYZE capture)
+scripts/              seed.ts (1M events), benchmark.ts (EXPLAIN ANALYZE capture), simulate-load.ts (contention simulator)
 src/partitions/       partition lifecycle: daily partitions, DETACH CONCURRENTLY, Parquet -> S3/MinIO, drop
 src/ingest/           POST /v1/events[/batch]  (ring buffer -> binary COPY, token buckets)
 src/query/            analytics services + rollup-vs-raw routing (range.ts is pure)
@@ -311,9 +397,10 @@ src/tenants/          tenant CRUD + key rotation
 src/alerts/           rules/events services, routes, evaluator, outbox dispatcher
 src/middleware/       api-key auth, per-tenant rate limiting
 src/health/           /health (probe) + /internal/db-health (token-gated diagnostics)
+src/collectors/       lock-tree collector (pg_blocking_pids + pg_locks) and SQL query normalizer
 benchmarks/k6/        k6 load test, 50 concurrent tenants (scripts/k6.sh)
 docs/adr/             architecture decision records
-docker/               primary (pg_cron image + conf), replica, pgbouncer (MinIO: see docker-compose.yml)
+docker/               primary (pg_cron image + conf), replica, pgbouncer (MinIO: see docker-compose.yml), demo (sandbox init + seed)
 ```
 
 ## Buffered ingest
