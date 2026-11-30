@@ -29,7 +29,7 @@ const TOKEN = new RegExp(
     String.raw`|'(?:[^']|'')*(?:'|$)`, // standard string
     String.raw`|\$(?<tag>[A-Za-z_]\w*)?\$[\s\S]*?(?:\$\k<tag>\$|$)`, // $$..$$ / $tag$..$tag$
     String.raw`|\$\d+`, // $1 placeholder
-    String.raw`|(?<![\w$.])(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?!\w)`, // numbers
+    String.raw`|(?<![\w$.])(?:0[xX][0-9a-fA-F]+|(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)(?!\w)`, // numbers
     String.raw`)`,
   ].join(''),
   'g',
