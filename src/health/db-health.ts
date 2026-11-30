@@ -4,6 +4,8 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { primaryPool } from '../db/pool.js';
 import { replicaLag } from './route.js';
 import { ingestStats } from '../ingest/pipeline.js';
+import { collectLockTree } from '../collectors/locks.js';
+import { normalizeQuery } from '../collectors/normalize.js';
 
 /**
  * GET /internal/db-health - operator diagnostics.
@@ -13,12 +15,19 @@ import { ingestStats } from '../ingest/pipeline.js';
  * so it requires `Authorization: Bearer <INTERNAL_API_TOKEN>` and answers 404
  * when no token is configured (the endpoint does not exist unless enabled).
  *
+ * `locks` lists blocked sessions and their root blockers (see
+ * src/collectors/locks.ts). Query text in `locks` and `slow_queries` is
+ * normalized: literals become $1 so tenant data does not leak through
+ * diagnostics.
+ *
  * Each section is computed independently: one failing query (for example
  * pg_stat_statements not installed) reports its own error and does not hide
  * the other sections.
  */
 
 const SLOW_QUERY_LIMIT = 10;
+// Rows fetched before merging entries that normalize to the same text.
+const SLOW_QUERY_FETCH = SLOW_QUERY_LIMIT * 5;
 const MAX_QUERY_TEXT = 500;
 const SECTION_TIMEOUT_MS = 2_000;
 
@@ -72,6 +81,55 @@ export function shapeConnections(
 export function truncateQuery(q: string, max = MAX_QUERY_TEXT): string {
   const flat = q.replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat;
+}
+
+export interface StatementRow {
+  query: string | null;
+  calls: string | number | null;
+  total: string | number | null;
+  rows: string | number | null;
+}
+
+export interface SlowQuery {
+  query: string;
+  calls: number;
+  mean_exec_ms: number;
+  total_exec_ms: number;
+  rows: number;
+}
+
+const finite = (v: unknown): number => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+
+/**
+ * Normalize pg_stat_statements rows and merge entries whose normalized text is
+ * identical (utility statements keep literals; IN lists of different lengths
+ * get separate entries before PostgreSQL 18). The mean is recomputed from the
+ * merged totals, so calls = 0 or NULL columns give 0 instead of NaN.
+ */
+export function shapeSlowQueries(rows: StatementRow[], limit = SLOW_QUERY_LIMIT): SlowQuery[] {
+  const merged = new Map<string, { calls: number; total: number; rows: number }>();
+  for (const r of rows) {
+    const text = normalizeQuery(r.query);
+    if (!text) continue;
+    const m = merged.get(text) ?? { calls: 0, total: 0, rows: 0 };
+    m.calls += finite(r.calls);
+    m.total += finite(r.total);
+    m.rows += finite(r.rows);
+    merged.set(text, m);
+  }
+  return [...merged]
+    .map(([query, m]) => ({
+      query,
+      calls: m.calls,
+      mean_exec_ms: m.calls > 0 ? Number((m.total / m.calls).toFixed(3)) : 0,
+      total_exec_ms: Number(m.total.toFixed(3)),
+      rows: m.rows,
+    }))
+    .sort((a, b) => b.mean_exec_ms - a.mean_exec_ms)
+    .slice(0, limit);
 }
 
 // ---------------------------------------------------------------------------
@@ -136,34 +194,25 @@ async function bufferSection(): Promise<
   return { available: true, depth: s.depth, fill_ratio: Number(s.fill.toFixed(4)), dropped: s.dropped };
 }
 
-interface SlowQuery {
-  query: string;
-  calls: number;
-  mean_exec_ms: number;
-  total_exec_ms: number;
-  rows: number;
+async function slowQueriesSection(): Promise<{ queries: SlowQuery[] }> {
+  // PostgreSQL 12 names the columns mean_time / total_time; 13+ use *_exec_time.
+  // Read through to_jsonb() so one statement parses on both.
+  const { rows } = await primaryPool.query<StatementRow>(
+    `SELECT query, calls, total, rows
+       FROM (SELECT query, calls, rows,
+                    COALESCE(to_jsonb(s) ->> 'total_exec_time', to_jsonb(s) ->> 'total_time')::float8 AS total,
+                    COALESCE(to_jsonb(s) ->> 'mean_exec_time', to_jsonb(s) ->> 'mean_time')::float8 AS mean
+               FROM pg_stat_statements s
+              WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())) x
+      ORDER BY mean DESC NULLS LAST
+      LIMIT $1`,
+    [SLOW_QUERY_FETCH],
+  );
+  return { queries: shapeSlowQueries(rows) };
 }
 
-async function slowQueriesSection(): Promise<{ queries: SlowQuery[] }> {
-  const { rows } = await primaryPool.query<{
-    query: string; calls: string; mean: string; total: string; rows: string;
-  }>(
-    `SELECT query, calls, mean_exec_time AS mean, total_exec_time AS total, rows
-       FROM pg_stat_statements
-      WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-      ORDER BY mean_exec_time DESC
-      LIMIT $1`,
-    [SLOW_QUERY_LIMIT],
-  );
-  return {
-    queries: rows.map((r) => ({
-      query: truncateQuery(r.query),
-      calls: Number(r.calls),
-      mean_exec_ms: Number(Number(r.mean).toFixed(3)),
-      total_exec_ms: Number(Number(r.total).toFixed(3)),
-      rows: Number(r.rows),
-    })),
-  };
+async function locksSection(): Promise<Awaited<ReturnType<typeof collectLockTree>>> {
+  return collectLockTree(primaryPool);
 }
 
 // ---------------------------------------------------------------------------
@@ -180,12 +229,13 @@ export async function registerDbHealthRoute(app: FastifyInstance): Promise<void>
       return reply.code(401).header('WWW-Authenticate', 'Bearer').send({ error: 'unauthorized' });
     }
 
-    const [cache, connections, replication, buffer, slow] = await Promise.all([
+    const [cache, connections, replication, buffer, slow, locks] = await Promise.all([
       section(cacheSection),
       section(connectionsSection),
       section(replicationSection),
       section(bufferSection),
       section(slowQueriesSection),
+      section(locksSection),
     ]);
 
     return reply.header('cache-control', 'no-store').send({
@@ -195,6 +245,7 @@ export async function registerDbHealthRoute(app: FastifyInstance): Promise<void>
       replication_lag: replication,
       ingest_buffer: buffer,
       slow_queries: slow,
+      locks,
     });
   });
 }
